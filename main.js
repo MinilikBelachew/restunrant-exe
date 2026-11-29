@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, shell } = require('electron');
 const { spawn, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -386,8 +386,10 @@ async function startPostgres(paths, envVars) {
       // ignore
     }
 
-    // Wait for Postgres readiness
-    for (let i = 0; i < 40; i++) {
+    // Wait up to 2 minutes for Postgres readiness (crash recovery after power loss can take >30s)
+    const pgDeadline = Date.now() + 120_000;
+    while (Date.now() < pgDeadline) {
+      if (!pgProc) break;
       try {
         await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(PG_PORT), '-U', 'postgres']);
         pgReady = true;
@@ -581,6 +583,12 @@ function createTray(paths) {
     {
       label: `Tablet URLs: ${lanUrls.length ? lanUrls.join(', ') : 'localhost:' + FRONTEND_PORT}`,
       enabled: false,
+    },
+    {
+      label: 'Open App Data & Logs Folder',
+      click: () => {
+        void shell.openPath(paths.userDataDir);
+      },
     },
     {
       label: 'Check for Updates...',
