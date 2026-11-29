@@ -467,26 +467,43 @@ async function stopPostgres(paths) {
   }
 }
 
-function waitForHttp(url, timeoutMs = 45000, getProc = null) {
+function waitForHttp(url, timeoutMs = 45000, getProc = null, requestTimeoutMs = 15000) {
   const start = Date.now();
   return new Promise((resolve, reject) => {
+    let settled = false;
     const attempt = () => {
+      if (settled) return;
       const proc = getProc ? getProc() : null;
       if (proc && proc.exitCode !== null) {
+        settled = true;
         return reject(new Error(`Process exited early with code ${proc.exitCode} while waiting for ${url}`));
       }
-      const req = http.get(url, (res) => {
-        res.resume();
-        resolve();
-      });
-      req.on('error', () => {
+      let attemptDone = false;
+      const onFail = () => {
+        if (attemptDone || settled) return;
+        attemptDone = true;
         if (Date.now() - start > timeoutMs) {
+          settled = true;
           reject(new Error(`Timeout waiting for ${url}`));
         } else {
           setTimeout(attempt, 500);
         }
+      };
+      const req = http.get(url, { agent: false }, (res) => {
+        if (attemptDone || settled) {
+          res.resume();
+          return;
+        }
+        attemptDone = true;
+        settled = true;
+        res.resume();
+        resolve();
       });
-      req.setTimeout(5000, () => req.destroy());
+      req.on('error', onFail);
+      req.setTimeout(requestTimeoutMs, () => {
+        req.destroy();
+        onFail();
+      });
     };
     attempt();
   });
@@ -737,12 +754,14 @@ if (gotTheLock) {
         `http://127.0.0.1:${BACKEND_PORT}/backend/v1/health`,
         240000,
         () => backendProc,
+        10000,
       );
       startFrontend(paths, envVars);
       await waitForHttp(
         `http://127.0.0.1:${FRONTEND_PORT}`,
-        60000,
+        180000,
         () => frontendProc,
+        20000,
       );
 
       if (mainWindow) {
