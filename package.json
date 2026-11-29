@@ -38,8 +38,10 @@
     ],
     "publish": [
       {
-        "provider": "generic",
-        "url": "https://restaurant.learnica.net/desktop-updates"
+        "provider": "github",
+        "owner": "MinilikBelachew",
+        "repo": "restunrant-exe",
+        "releaseType": "release"
       }
     ],
     "win": {
@@ -58,7 +60,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Restorch"
+      "shortcutName": "Restorch",
+      "artifactName": "Restorch-Setup-${version}.${ext}"
     },
     "extraResources": [
       {

@@ -5,7 +5,7 @@ Restorch Offline POS Desktop Server & Client (Electron wrapper for Windows).
 ## Features Included in Builds
 - **V8 Bytecode Protection (`bytenode` + `esbuild`):** Compiles `main.js` and the NestJS backend into `.jsc` binary bytecode without source maps or `.d.ts` files.
 - **Hardware-Bound Single-Restaurant License (Ed25519):** First-Time Setup binds the restaurant tenant to the PC's hardware ID (`MachineGuid`) and verifies the signed `license.json` offline on every launch. Super Admins can reset the binding from `/super-admin/tenants/<id>`.
-- **Automatic Over-the-Air Updates (`electron-updater`):** Checks `https://restaurant.learnica.net/desktop-updates/` and updates the app while preserving `%APPDATA%\restorch-desktop\pgdata`.
+- **Automatic Over-the-Air Updates (`electron-updater`):** Checks GitHub Releases (`MinilikBelachew/restunrant-exe`) and updates the app while preserving `%APPDATA%\restorch-desktop\pgdata`.
 
 ## Cloud Server Prerequisite
 Add the Ed25519 private signing key to your Cloud backend `.env` / `PROD_ENV_FILE`:
@@ -53,4 +53,4 @@ restunrat/
    ```
 
 The installer and `latest.yml` (for auto-updates) will be generated in `restunrant-exe/dist/`.
-Upload `Restorch Setup <version>.exe`, `Restorch Setup <version>.exe.blockmap`, and `latest.yml` to `https://restaurant.learnica.net/desktop-updates/` to push an automatic update to existing restaurants.
+Create a GitHub Release (`v<version>`) on `MinilikBelachew/restunrant-exe` and upload `Restorch-Setup-<version>.exe`, `Restorch-Setup-<version>.exe.blockmap`, and `latest.yml` to push an automatic update to existing restaurants.
