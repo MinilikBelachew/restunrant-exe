@@ -486,7 +486,7 @@ function waitForHttp(url, timeoutMs = 45000, getProc = null) {
           setTimeout(attempt, 500);
         }
       });
-      req.setTimeout(2000, () => req.destroy());
+      req.setTimeout(5000, () => req.destroy());
     };
     attempt();
   });
@@ -734,7 +734,7 @@ if (gotTheLock) {
       await verifyDesktopHardwareLicense(paths, envVars.DESKTOP_HARDWARE_HASH);
       startBackend(paths, envVars);
       await waitForHttp(
-        `http://127.0.0.1:${BACKEND_PORT}/backend/v1/sync/status`,
+        `http://127.0.0.1:${BACKEND_PORT}/backend/v1/health`,
         240000,
         () => backendProc,
       );
