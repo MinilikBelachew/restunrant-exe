@@ -142,13 +142,25 @@ async function verifyDesktopHardwareLicense(paths, hardwareHash) {
     throw new Error('Missing embedded license public key.');
   }
 
-  const canonical = JSON.stringify({
-    version: license.version,
-    tenantId: license.tenantId,
-    hardwareHash: license.hardwareHash,
-    deviceLabel: license.deviceLabel || 'POS-PC',
-    issuedAt: license.issuedAt,
-  });
+  const canonical =
+    license.version === 1
+      ? JSON.stringify({
+          version: license.version,
+          tenantId: license.tenantId,
+          hardwareHash: license.hardwareHash,
+          deviceLabel: license.deviceLabel || 'POS-PC',
+          issuedAt: license.issuedAt,
+        })
+      : JSON.stringify({
+          version: license.version,
+          tenantId: license.tenantId,
+          hardwareHash: license.hardwareHash,
+          deviceLabel: license.deviceLabel || 'POS-PC',
+          issuedAt: license.issuedAt,
+          suspended: Boolean(license.suspended),
+          suspendedReason: license.suspendedReason || null,
+          expiresAt: license.expiresAt || null,
+        });
 
   const sigValid = crypto.verify(
     null,
