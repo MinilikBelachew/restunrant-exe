@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, shell, powerMonitor } = require('electron');
 const { spawn, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -386,8 +386,8 @@ async function startPostgres(paths, envVars) {
       // ignore
     }
 
-    // Wait up to 2 minutes for Postgres readiness (crash recovery after power loss can take >30s)
-    const pgDeadline = Date.now() + 120_000;
+    // Wait up to 5 minutes for Postgres readiness (crash recovery fsync after power loss on Windows boot can exceed 2 minutes)
+    const pgDeadline = Date.now() + 300_000;
     while (Date.now() < pgDeadline) {
       if (!pgProc) break;
       try {
@@ -395,7 +395,7 @@ async function startPostgres(paths, envVars) {
         pgReady = true;
         break;
       } catch {
-        await new Promise((r) => setTimeout(r, 500));
+        await new Promise((r) => setTimeout(r, 1500));
       }
     }
 
@@ -445,6 +445,48 @@ async function startPostgres(paths, envVars) {
     fs.writeFileSync(markerPath, currentVersion, 'utf8');
   }
   appendLog(paths.logPath, 'PostgreSQL & migrations ready.');
+}
+
+function stopChildProcesses() {
+  if (frontendProc) {
+    try {
+      frontendProc.kill();
+    } catch {
+      // ignore
+    }
+    frontendProc = null;
+  }
+  if (backendProc) {
+    try {
+      backendProc.kill();
+    } catch {
+      // ignore
+    }
+    backendProc = null;
+  }
+}
+
+function stopPostgresSync(paths) {
+  const pgCtl = path.join(paths.pgBinDir, 'pg_ctl.exe');
+  if (fs.existsSync(pgCtl) && fs.existsSync(paths.pgDataDir)) {
+    try {
+      execFileSync(pgCtl, ['-D', paths.pgDataDir, 'stop', '-m', 'fast'], {
+        windowsHide: true,
+        timeout: 10000,
+      });
+      appendLog(paths.logPath, 'PostgreSQL stopped cleanly on OS shutdown.');
+    } catch (err) {
+      appendLog(paths.logPath, `PostgreSQL sync stop notice: ${err.message}`);
+    }
+  }
+  if (pgProc) {
+    try {
+      pgProc.kill();
+    } catch {
+      // ignore
+    }
+    pgProc = null;
+  }
 }
 
 async function stopPostgres(paths) {
@@ -746,34 +788,67 @@ if (gotTheLock) {
     setupAutoUpdater(paths);
 
     try {
-      const envVars = ensureUserEnv(paths);
-      await startPostgres(paths, envVars);
-      await verifyDesktopHardwareLicense(paths, envVars.DESKTOP_HARDWARE_HASH);
-      startBackend(paths, envVars);
-      await waitForHttp(
-        `http://127.0.0.1:${BACKEND_PORT}/backend/v1/health`,
-        240000,
-        () => backendProc,
-        10000,
-      );
-      startFrontend(paths, envVars);
-      await waitForHttp(
-        `http://127.0.0.1:${FRONTEND_PORT}`,
-        180000,
-        () => frontendProc,
-        20000,
-      );
+      let started = false;
+      while (!started) {
+        try {
+          const envVars = ensureUserEnv(paths);
+          await startPostgres(paths, envVars);
+          await verifyDesktopHardwareLicense(paths, envVars.DESKTOP_HARDWARE_HASH);
+          startBackend(paths, envVars);
+          await waitForHttp(
+            `http://127.0.0.1:${BACKEND_PORT}/backend/v1/health`,
+            240000,
+            () => backendProc,
+            10000,
+          );
+          startFrontend(paths, envVars);
+          await waitForHttp(
+            `http://127.0.0.1:${FRONTEND_PORT}`,
+            180000,
+            () => frontendProc,
+            20000,
+          );
 
-      if (mainWindow) {
-        await mainWindow.loadURL(`http://localhost:${FRONTEND_PORT}`);
+          if (mainWindow) {
+            await mainWindow.loadURL(`http://localhost:${FRONTEND_PORT}`);
+          }
+          started = true;
+        } catch (err) {
+          appendLog(paths.logPath, `Startup error: ${err.stack || err.message}`);
+          stopChildProcesses();
+          await stopPostgres(paths);
+
+          const res = await dialog.showMessageBox(mainWindow || undefined, {
+            type: 'error',
+            buttons: ['Retry Startup', 'Open Logs Folder', 'Quit'],
+            defaultId: 0,
+            cancelId: 2,
+            title: 'Restorch Startup Error',
+            message: 'Failed to start local services',
+            detail: `${err.message}\n\nLog: ${paths.logPath}`,
+          });
+
+          if (res.response === 1) {
+            await shell.openPath(paths.userDataDir);
+          } else if (res.response !== 0) {
+            isQuitting = true;
+            app.quit();
+            return;
+          }
+        }
       }
-    } catch (err) {
-      appendLog(paths.logPath, `Startup error: ${err.stack || err.message}`);
-      dialog.showErrorBox(
-        'Restorch Startup Error',
-        `Failed to start local services:\n\n${err.message}\n\nLog: ${paths.logPath}`,
-      );
+    } catch (fatalErr) {
+      appendLog(paths.logPath, `Fatal startup error: ${fatalErr.stack || fatalErr.message}`);
+      isQuitting = true;
+      app.quit();
     }
+  });
+
+  powerMonitor.on('shutdown', () => {
+    isQuitting = true;
+    const paths = getPaths();
+    stopChildProcesses();
+    stopPostgresSync(paths);
   });
 
   app.on('before-quit', () => {
@@ -782,22 +857,7 @@ if (gotTheLock) {
 
   app.on('will-quit', async (e) => {
     const paths = getPaths();
-    if (frontendProc) {
-      try {
-        frontendProc.kill();
-      } catch {
-        // ignore
-      }
-      frontendProc = null;
-    }
-    if (backendProc) {
-      try {
-        backendProc.kill();
-      } catch {
-        // ignore
-      }
-      backendProc = null;
-    }
+    stopChildProcesses();
     e.preventDefault();
     await stopPostgres(paths);
     app.exit(0);
