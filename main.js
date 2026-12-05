@@ -4,13 +4,18 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 
-const PG_PORT = 5433;
-const BACKEND_PORT = 3001;
-const FRONTEND_PORT = 3000;
+const DEFAULT_PG_PORT = 5433;
+const DEFAULT_BACKEND_PORT = 3001;
+const DEFAULT_FRONTEND_PORT = 3000;
 const DB_NAME = 'restorch';
 const CLOUD_URL = 'https://restaurant.learnica.net';
+
+let activePgPort = DEFAULT_PG_PORT;
+let activeBackendPort = DEFAULT_BACKEND_PORT;
+let activeFrontendPort = DEFAULT_FRONTEND_PORT;
 
 let mainWindow = null;
 let tray = null;
@@ -105,7 +110,7 @@ async function verifyDesktopHardwareLicense(paths, hardwareHash) {
       '-h',
       '127.0.0.1',
       '-p',
-      String(PG_PORT),
+      String(activePgPort),
       '-U',
       'postgres',
       '-d',
@@ -208,18 +213,114 @@ function execPromise(file, args, options = {}) {
   });
 }
 
+function checkHostPortFree(port, host, opts = {}) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', (err) => {
+      if (
+        opts.ignoreUnsupported &&
+        (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL')
+      ) {
+        return resolve(true);
+      }
+      resolve(false);
+    });
+    srv.once('listening', () => {
+      srv.close(() => resolve(true));
+    });
+    const listenConfig = host
+      ? { port, host, exclusive: true, ...opts.listenOpts }
+      : { port, exclusive: true, ...opts.listenOpts };
+    srv.listen(listenConfig);
+  });
+}
+
+async function isPortFree(port) {
+  // Check exact dual-stack default bind used by NestJS/Express (`listen(port)`) plus explicit IPv4/IPv6 loopbacks
+  if (!(await checkHostPortFree(port, null))) return false;
+  if (!(await checkHostPortFree(port, '127.0.0.1'))) return false;
+  if (!(await checkHostPortFree(port, '0.0.0.0'))) return false;
+  if (!(await checkHostPortFree(port, '::1', { ignoreUnsupported: true }))) return false;
+  return true;
+}
+
+async function findFreePort(preferredPort, exclude = new Set(), maxAttempts = 40) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const candidate = preferredPort + i;
+    if (exclude.has(candidate)) continue;
+    if (await isPortFree(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`No free TCP port found starting from ${preferredPort}`);
+}
+
+function readPostmasterPort(pgDataDir) {
+  const pidPath = path.join(pgDataDir, 'postmaster.pid');
+  if (!fs.existsSync(pidPath)) return null;
+  try {
+    const lines = fs.readFileSync(pidPath, 'utf8').split(/\r?\n/);
+    const port = parseInt((lines[3] || '').trim(), 10);
+    return Number.isFinite(port) && port > 0 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveActivePorts(paths) {
+  const pgCtl = path.join(paths.pgBinDir, 'pg_ctl.exe');
+  const pgIsReady = path.join(paths.pgBinDir, 'pg_isready.exe');
+
+  let pgPort = null;
+  if (fs.existsSync(path.join(paths.pgDataDir, 'PG_VERSION')) && fs.existsSync(pgCtl)) {
+    try {
+      await execPromise(pgCtl, ['-D', paths.pgDataDir, 'status']);
+      const runningPort = readPostmasterPort(paths.pgDataDir) || DEFAULT_PG_PORT;
+      await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(runningPort), '-U', 'postgres']);
+      pgPort = runningPort;
+      appendLog(paths.logPath, `Detected running Restorch PostgreSQL on port ${pgPort} via pg_ctl status.`);
+    } catch {
+      pgPort = null;
+    }
+  }
+
+  if (pgPort === null) {
+    pgPort = await findFreePort(DEFAULT_PG_PORT);
+    if (pgPort !== DEFAULT_PG_PORT) {
+      appendLog(paths.logPath, `Port ${DEFAULT_PG_PORT} is busy; using free PostgreSQL port ${pgPort}.`);
+    }
+  }
+
+  const used = new Set([pgPort]);
+  const backendPort = await findFreePort(DEFAULT_BACKEND_PORT, used);
+  if (backendPort !== DEFAULT_BACKEND_PORT) {
+    appendLog(paths.logPath, `Port ${DEFAULT_BACKEND_PORT} is busy; using free backend port ${backendPort}.`);
+  }
+  used.add(backendPort);
+
+  const frontendPort = await findFreePort(DEFAULT_FRONTEND_PORT, used);
+  if (frontendPort !== DEFAULT_FRONTEND_PORT) {
+    appendLog(paths.logPath, `Port ${DEFAULT_FRONTEND_PORT} is busy; using free frontend port ${frontendPort}.`);
+  }
+
+  activePgPort = pgPort;
+  activeBackendPort = backendPort;
+  activeFrontendPort = frontendPort;
+}
+
 function ensureUserEnv(paths) {
   fs.mkdirSync(paths.userDataDir, { recursive: true });
   fs.mkdirSync(paths.filesDir, { recursive: true });
 
-  const lanOrigins = getLocalLanIps().map((ip) => `http://${ip}:${FRONTEND_PORT}`);
+  const lanOrigins = getLocalLanIps().map((ip) => `http://${ip}:${activeFrontendPort}`);
   const frontendDomains = [
-    `http://localhost:${FRONTEND_PORT}`,
-    `http://127.0.0.1:${FRONTEND_PORT}`,
+    `http://localhost:${activeFrontendPort}`,
+    `http://127.0.0.1:${activeFrontendPort}`,
     ...lanOrigins,
   ].join(',');
 
-  const dbUrl = `postgresql://postgres@127.0.0.1:${PG_PORT}/${DB_NAME}?schema=public`;
+  const dbUrl = `postgresql://postgres@127.0.0.1:${activePgPort}/${DB_NAME}?schema=public`;
 
   let envContent = '';
   if (fs.existsSync(paths.envPath)) {
@@ -229,16 +330,16 @@ function ensureUserEnv(paths) {
   const defaults = {
     NODE_ENV: 'production',
     TZ: 'Africa/Addis_Ababa',
-    APP_PORT: String(BACKEND_PORT),
+    APP_PORT: String(activeBackendPort),
     APP_NAME: '"Restorch"',
     API_PREFIX: 'backend',
     APP_FALLBACK_LANGUAGE: 'en',
     APP_HEADER_LANGUAGE: 'x-custom-lang',
     FRONTEND_DOMAIN: frontendDomains,
-    BACKEND_DOMAIN: `http://localhost:${BACKEND_PORT}`,
+    BACKEND_DOMAIN: `http://localhost:${activeBackendPort}`,
     DATABASE_TYPE: 'postgres',
     DATABASE_HOST: '127.0.0.1',
-    DATABASE_PORT: String(PG_PORT),
+    DATABASE_PORT: String(activePgPort),
     DATABASE_USERNAME: 'postgres',
     DATABASE_PASSWORD: '',
     DATABASE_NAME: DB_NAME,
@@ -268,9 +369,10 @@ function ensureUserEnv(paths) {
     DESKTOP_HARDWARE_HASH: getLocalHardwareHash(),
   };
 
-  // Always update dynamic local values (FRONTEND_DOMAIN, DATABASE_URL, APP_PORT, offline flags)
+  // Always update dynamic local values (FRONTEND_DOMAIN, BACKEND_DOMAIN, DATABASE_URL, APP_PORT, offline flags)
   const alwaysUpdate = new Set([
     'FRONTEND_DOMAIN',
+    'BACKEND_DOMAIN',
     'DATABASE_URL',
     'APP_PORT',
     'DATABASE_PORT',
@@ -350,35 +452,36 @@ async function startPostgres(paths, envVars) {
   }
 
   let pgReady = false;
-  try {
-    await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(PG_PORT), '-U', 'postgres']);
-    pgReady = true;
-    appendLog(paths.logPath, `PostgreSQL already running on port ${PG_PORT}.`);
-  } catch {
-    pgReady = false;
+  if (fs.existsSync(path.join(paths.pgDataDir, 'PG_VERSION'))) {
+    try {
+      await execPromise(pgCtl, ['-D', paths.pgDataDir, 'status']);
+      const runningPort = readPostmasterPort(paths.pgDataDir) || activePgPort;
+      await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(runningPort), '-U', 'postgres']);
+      activePgPort = runningPort;
+      pgReady = true;
+      appendLog(paths.logPath, `PostgreSQL already running on port ${activePgPort}.`);
+    } catch {
+      pgReady = false;
+    }
   }
 
   if (!pgReady) {
     // Recover from stale postmaster.pid left behind after a power loss or crash
     const pidPath = path.join(paths.pgDataDir, 'postmaster.pid');
     if (fs.existsSync(pidPath)) {
+      appendLog(paths.logPath, 'Removing stale PostgreSQL postmaster.pid after unclean shutdown...');
       try {
-        await execPromise(pgCtl, ['-D', paths.pgDataDir, 'status']);
+        fs.unlinkSync(pidPath);
       } catch {
-        appendLog(paths.logPath, 'Removing stale PostgreSQL postmaster.pid after unclean shutdown...');
-        try {
-          fs.unlinkSync(pidPath);
-        } catch {
-          // ignore
-        }
+        // ignore
       }
     }
 
-    appendLog(paths.logPath, `Starting PostgreSQL on port ${PG_PORT}...`);
+    appendLog(paths.logPath, `Starting PostgreSQL on port ${activePgPort}...`);
     const pgLogFd = fs.openSync(paths.pgLogPath, 'a');
     pgProc = spawn(
       postgresExe,
-      ['-D', paths.pgDataDir, '-p', String(PG_PORT)],
+      ['-D', paths.pgDataDir, '-p', String(activePgPort)],
       {
         detached: false,
         stdio: ['ignore', pgLogFd, pgLogFd],
@@ -403,7 +506,7 @@ async function startPostgres(paths, envVars) {
     while (Date.now() < pgDeadline) {
       if (!pgProc) break;
       try {
-        await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(PG_PORT), '-U', 'postgres']);
+        await execPromise(pgIsReady, ['-h', '127.0.0.1', '-p', String(activePgPort), '-U', 'postgres']);
         pgReady = true;
         break;
       } catch {
@@ -412,7 +515,7 @@ async function startPostgres(paths, envVars) {
     }
 
     if (!pgReady) {
-      throw new Error(`PostgreSQL failed to start on port ${PG_PORT}. Check ${paths.pgLogPath}`);
+      throw new Error(`PostgreSQL failed to start on port ${activePgPort}. Check ${paths.pgLogPath}`);
     }
   }
 
@@ -421,7 +524,7 @@ async function startPostgres(paths, envVars) {
     '-h',
     '127.0.0.1',
     '-p',
-    String(PG_PORT),
+    String(activePgPort),
     '-U',
     'postgres',
     '-tAc',
@@ -430,7 +533,7 @@ async function startPostgres(paths, envVars) {
 
   if (check.stdout.trim() !== '1') {
     appendLog(paths.logPath, `Creating database ${DB_NAME}...`);
-    await execPromise(createdb, ['-h', '127.0.0.1', '-p', String(PG_PORT), '-U', 'postgres', DB_NAME]);
+    await execPromise(createdb, ['-h', '127.0.0.1', '-p', String(activePgPort), '-U', 'postgres', DB_NAME]);
   }
 
   // Run Prisma migrations only on first run or after app version update
@@ -591,7 +694,8 @@ function startFrontend(paths, envVars) {
       ...process.env,
       ...envVars,
       HOSTNAME: '0.0.0.0',
-      PORT: String(FRONTEND_PORT),
+      PORT: String(activeFrontendPort),
+      APP_PORT: String(activeBackendPort),
       ELECTRON_RUN_AS_NODE: '1',
     },
   });
@@ -635,12 +739,20 @@ function createSplashHtml() {
 }
 
 function createTray(paths) {
-  if (!fs.existsSync(paths.trayIconPath)) return;
-  const icon = nativeImage.createFromPath(paths.trayIconPath);
-  tray = new Tray(icon);
-  tray.setToolTip('Restorch Offline POS');
+  if (!tray) {
+    if (!fs.existsSync(paths.trayIconPath)) return;
+    const icon = nativeImage.createFromPath(paths.trayIconPath);
+    tray = new Tray(icon);
+    tray.setToolTip('Restorch Offline POS');
+    tray.on('double-click', () => {
+      if (mainWindow) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  }
 
-  const lanUrls = getLocalLanIps().map((ip) => `http://${ip}:${FRONTEND_PORT}`);
+  const lanUrls = getLocalLanIps().map((ip) => `http://${ip}:${activeFrontendPort}`);
   const contextMenu = Menu.buildFromTemplate([
     {
       label: 'Open Restorch',
@@ -652,7 +764,7 @@ function createTray(paths) {
       },
     },
     {
-      label: `Tablet URLs: ${lanUrls.length ? lanUrls.join(', ') : 'localhost:' + FRONTEND_PORT}`,
+      label: `Tablet URLs: ${lanUrls.length ? lanUrls.join(', ') : 'localhost:' + activeFrontendPort}`,
       enabled: false,
     },
     {
@@ -692,12 +804,6 @@ function createTray(paths) {
   ]);
 
   tray.setContextMenu(contextMenu);
-  tray.on('double-click', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  });
 }
 
 function createWindow(paths) {
@@ -803,26 +909,28 @@ if (gotTheLock) {
       let started = false;
       while (!started) {
         try {
+          await resolveActivePorts(paths);
+          createTray(paths);
           const envVars = ensureUserEnv(paths);
           await startPostgres(paths, envVars);
           await verifyDesktopHardwareLicense(paths, envVars.DESKTOP_HARDWARE_HASH);
           startBackend(paths, envVars);
           await waitForHttp(
-            `http://127.0.0.1:${BACKEND_PORT}/backend/v1/health`,
+            `http://127.0.0.1:${activeBackendPort}/backend/v1/health`,
             240000,
             () => backendProc,
             10000,
           );
           startFrontend(paths, envVars);
           await waitForHttp(
-            `http://127.0.0.1:${FRONTEND_PORT}`,
+            `http://127.0.0.1:${activeFrontendPort}`,
             180000,
             () => frontendProc,
             20000,
           );
 
           if (mainWindow) {
-            await mainWindow.loadURL(`http://localhost:${FRONTEND_PORT}`);
+            await mainWindow.loadURL(`http://localhost:${activeFrontendPort}`);
           }
           started = true;
         } catch (err) {
@@ -830,19 +938,24 @@ if (gotTheLock) {
           stopChildProcesses();
           await stopPostgres(paths);
 
-          const res = await dialog.showMessageBox(mainWindow || undefined, {
-            type: 'error',
-            buttons: ['Retry Startup', 'Open Logs Folder', 'Quit'],
-            defaultId: 0,
-            cancelId: 2,
-            title: 'Restorch Startup Error',
-            message: 'Failed to start local services',
-            detail: `${err.message}\n\nLog: ${paths.logPath}`,
-          });
+          while (true) {
+            const res = await dialog.showMessageBox(mainWindow || undefined, {
+              type: 'error',
+              buttons: ['Retry Startup', 'Open Logs Folder', 'Quit'],
+              defaultId: 0,
+              cancelId: 2,
+              title: 'Restorch Startup Error',
+              message: 'Failed to start local services',
+              detail: `${err.message}\n\nLog: ${paths.logPath}`,
+            });
 
-          if (res.response === 1) {
-            await shell.openPath(paths.userDataDir);
-          } else if (res.response !== 0) {
+            if (res.response === 1) {
+              await shell.openPath(paths.userDataDir);
+              continue;
+            }
+            if (res.response === 0) {
+              break;
+            }
             isQuitting = true;
             app.quit();
             return;
