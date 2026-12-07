@@ -22,7 +22,7 @@
     "productName": "Restorch",
     "electronDist": "node_modules/electron/dist",
     "asar": true,
-    "compression": "maximum",
+    "compression": "normal",
     "directories": {
       "output": "dist"
     },
@@ -34,7 +34,9 @@
       "node_modules/**/*",
       "!main.js",
       "!scripts/**/*",
-      "!build-staging/**/*"
+      "!build-staging/**/*",
+      "!android-app/**/*",
+      "!.github/**/*"
     ],
     "publish": [
       {
@@ -132,7 +134,14 @@
           "!release-it/**/*",
           "!@release-it/**/*",
           "!@commitlint/**/*",
-          "!env-cmd/**/*"
+          "!env-cmd/**/*",
+          "!.cache/**/*",
+          "!webpack/**/*",
+          "!@angular-devkit/**/*",
+          "!**/*debian*",
+          "!**/*rhel*",
+          "!**/*darwin*",
+          "!**/*linux*"
         ]
       },
       {

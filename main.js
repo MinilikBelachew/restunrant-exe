@@ -12,6 +12,11 @@ const DEFAULT_BACKEND_PORT = 3001;
 const DEFAULT_FRONTEND_PORT = 3000;
 const DB_NAME = 'restorch';
 const CLOUD_URL = 'https://restaurant.learnica.net';
+const IS_LOW_RAM_PC = os.totalmem() <= 4.5 * 1024 * 1024 * 1024;
+
+if (IS_LOW_RAM_PC) {
+  app.disableHardwareAcceleration();
+}
 
 let activePgPort = DEFAULT_PG_PORT;
 let activeBackendPort = DEFAULT_BACKEND_PORT;
@@ -23,6 +28,7 @@ let pgProc = null;
 let backendProc = null;
 let frontendProc = null;
 let isQuitting = false;
+let servicesReady = false;
 let autoUpdaterInstance = null;
 
 const gotTheLock = app.requestSingleInstanceLock();
@@ -57,6 +63,19 @@ function getPaths() {
     logPath: path.join(userDataDir, 'restorch.log'),
     pgLogPath: path.join(userDataDir, 'postgres.log'),
   };
+}
+
+function rotateLogIfLarge(filePath, maxBytes = 5 * 1024 * 1024) {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    if (fs.statSync(filePath).size > maxBytes) {
+      const oldPath = `${filePath}.old`;
+      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      fs.renameSync(filePath, oldPath);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function appendLog(logPath, msg) {
@@ -477,11 +496,31 @@ async function startPostgres(paths, envVars) {
       }
     }
 
-    appendLog(paths.logPath, `Starting PostgreSQL on port ${activePgPort}...`);
+    appendLog(
+      paths.logPath,
+      `Starting PostgreSQL on port ${activePgPort} (${IS_LOW_RAM_PC ? 'low-RAM' : 'standard'} profile)...`,
+    );
+    const pgTuningArgs = IS_LOW_RAM_PC
+      ? [
+          '-c', 'shared_buffers=64MB',
+          '-c', 'work_mem=2MB',
+          '-c', 'maintenance_work_mem=16MB',
+          '-c', 'max_connections=40',
+          '-c', 'wal_compression=on',
+          '-c', 'checkpoint_timeout=15min',
+        ]
+      : [
+          '-c', 'shared_buffers=128MB',
+          '-c', 'work_mem=4MB',
+          '-c', 'maintenance_work_mem=64MB',
+          '-c', 'max_connections=50',
+          '-c', 'wal_compression=on',
+          '-c', 'checkpoint_timeout=15min',
+        ];
     const pgLogFd = fs.openSync(paths.pgLogPath, 'a');
     pgProc = spawn(
       postgresExe,
-      ['-D', paths.pgDataDir, '-p', String(activePgPort)],
+      ['-D', paths.pgDataDir, '-p', String(activePgPort), ...pgTuningArgs],
       {
         detached: false,
         stdio: ['ignore', pgLogFd, pgLogFd],
@@ -545,6 +584,8 @@ async function startPostgres(paths, envVars) {
     appendLog(paths.logPath, 'Running Prisma migrations...');
     const prismaCli = path.join(paths.backendDir, 'node_modules', 'prisma', 'build', 'index.js');
     const schemaPath = path.join(paths.backendDir, 'prisma', 'schema.prisma');
+    const prismaCacheDir = path.join(paths.userDataDir, 'prisma-cache');
+    fs.mkdirSync(prismaCacheDir, { recursive: true });
     await execPromise(
       process.execPath,
       [prismaCli, 'migrate', 'deploy', '--schema', schemaPath],
@@ -553,6 +594,9 @@ async function startPostgres(paths, envVars) {
         env: {
           ...process.env,
           ...envVars,
+          CACHE_DIR: prismaCacheDir,
+          XDG_CACHE_HOME: prismaCacheDir,
+          CHECKPOINT_DISABLE: '1',
           ELECTRON_RUN_AS_NODE: '1',
         },
       },
@@ -669,12 +713,16 @@ function waitForHttp(url, timeoutMs = 45000, getProc = null, requestTimeoutMs = 
 function startBackend(paths, envVars) {
   appendLog(paths.logPath, 'Starting NestJS backend...');
   const entry = path.join(paths.backendDir, 'dist', 'main.js');
+  const backendNodeOpts = IS_LOW_RAM_PC ? '--max-old-space-size=512' : '--max-old-space-size=1024';
   backendProc = spawn(process.execPath, [entry], {
     cwd: paths.userDataDir,
     windowsHide: true,
     env: {
       ...process.env,
       ...envVars,
+      ...(backendNodeOpts
+        ? { NODE_OPTIONS: [process.env.NODE_OPTIONS, backendNodeOpts].filter(Boolean).join(' ') }
+        : {}),
       ELECTRON_RUN_AS_NODE: '1',
     },
   });
@@ -687,12 +735,16 @@ function startBackend(paths, envVars) {
 function startFrontend(paths, envVars) {
   appendLog(paths.logPath, 'Starting Next.js frontend...');
   const entry = path.join(paths.frontendDir, 'server.js');
+  const frontendNodeOpts = IS_LOW_RAM_PC ? '--max-old-space-size=320' : '--max-old-space-size=512';
   frontendProc = spawn(process.execPath, [entry], {
     cwd: paths.frontendDir,
     windowsHide: true,
     env: {
       ...process.env,
       ...envVars,
+      ...(frontendNodeOpts
+        ? { NODE_OPTIONS: [process.env.NODE_OPTIONS, frontendNodeOpts].filter(Boolean).join(' ') }
+        : {}),
       HOSTNAME: '0.0.0.0',
       PORT: String(activeFrontendPort),
       APP_PORT: String(activeBackendPort),
@@ -745,10 +797,7 @@ function createTray(paths) {
     tray = new Tray(icon);
     tray.setToolTip('Restorch Offline POS');
     tray.on('double-click', () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      showOrCreateMainWindow(paths);
     });
   }
 
@@ -757,9 +806,15 @@ function createTray(paths) {
     {
       label: 'Open Restorch',
       click: () => {
+        showOrCreateMainWindow(paths);
+      },
+    },
+    {
+      label: 'Free Window RAM (Server-Only)',
+      click: () => {
         if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
+          mainWindow.destroy();
+          mainWindow = null;
         }
       },
     },
@@ -829,13 +884,32 @@ function createWindow(paths) {
       mainWindow.hide();
     }
   });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
 }
 
-app.on('second-instance', () => {
+function showOrCreateMainWindow(paths) {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    return;
+  }
+  createWindow(paths);
+  if (servicesReady && mainWindow) {
+    void mainWindow.loadURL(`http://localhost:${activeFrontendPort}`);
+  }
+}
+
+app.on('second-instance', () => {
+  showOrCreateMainWindow(getPaths());
+});
+
+app.on('window-all-closed', (e) => {
+  if (!isQuitting && tray) {
+    e.preventDefault();
   }
 });
 
@@ -893,6 +967,8 @@ function setupAutoUpdater(paths) {
 if (gotTheLock) {
   app.whenReady().then(async () => {
     const paths = getPaths();
+    rotateLogIfLarge(paths.logPath);
+    rotateLogIfLarge(paths.pgLogPath);
 
     if (app.isPackaged) {
       app.setLoginItemSettings({
@@ -929,6 +1005,7 @@ if (gotTheLock) {
             20000,
           );
 
+          servicesReady = true;
           if (mainWindow) {
             await mainWindow.loadURL(`http://localhost:${activeFrontendPort}`);
           }
