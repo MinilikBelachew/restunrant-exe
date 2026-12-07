@@ -9,13 +9,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -37,10 +39,12 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -64,60 +68,116 @@ public class MainActivity extends Activity {
 
     private static final String PREFS_NAME = "restorch_pos_prefs";
     private static final String KEY_SERVER_BASE = "server_base_url";
-    private static final String DEFAULT_HOST = "192.168.1.200:3000";
-    private static final String HOTSPOT_HOST = "192.168.137.1:3000";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int CAMERA_PERM_REQ = 1002;
+    private static final long HEARTBEAT_INTERVAL_MS = 7000L;
+    private static final long DOUBLE_BACK_WINDOW_MS = 700L;
 
     private WebView webView;
-    private View setupOverlay;
-    private TextView statusText;
+    private View overlayContainer;
+
+    // Clean Loading State Views
+    private LinearLayout loadingPanel;
+    private TextView loadingTitle;
+    private TextView loadingSubtitle;
+
+    // Clean Not-Found / Manual Fallback Card Views
+    private LinearLayout actionCard;
+    private TextView cardTitle;
+    private TextView cardMessage;
+    private Button rescanBtn;
+    private TextView manualToggleLink;
+    private LinearLayout manualBox;
     private EditText hostInput;
-    private ProgressBar spinner;
     private Button connectBtn;
-    private Button scanBtn;
-    private Button hotspotBtn;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private ExecutorService bgExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService bgExecutor = Executors.newCachedThreadPool();
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingWebPermission;
+
     private volatile boolean isScanning = false;
+    private volatile boolean serverReachable = false;
+    private volatile boolean isResumed = false;
+    private volatile String activeServerBase = "";
+    private int consecutiveFailures = 0;
+    private long lastBackPressMs = 0L;
+
+    private final Runnable heartbeatTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isResumed) return;
+            if (overlayContainer.getVisibility() != View.VISIBLE && !isScanning && !activeServerBase.isEmpty()) {
+                final String target = activeServerBase;
+                bgExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        final boolean alive = isServerAlive(target, 1600);
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isResumed || isScanning) return;
+                                if (alive) {
+                                    consecutiveFailures = 0;
+                                    serverReachable = true;
+                                } else {
+                                    consecutiveFailures++;
+                                    serverReachable = false;
+                                    if (consecutiveFailures >= 2 && overlayContainer.getVisibility() != View.VISIBLE) {
+                                        consecutiveFailures = 0;
+                                        if (webView != null) {
+                                            webView.stopLoading();
+                                        }
+                                        startAutoDiscovery("Reconnecting to Restorch...", "Wi-Fi or server address changed — locating POS computer...");
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Keep Waiter / Kitchen / Bar / Cashier screens awake during shifts
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#0F172A"));
+        root.setBackgroundColor(Color.parseColor("#090D16"));
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#0F172A"));
+        webView.setBackgroundColor(Color.parseColor("#090D16"));
         configureWebView();
 
-        setupOverlay = buildSetupOverlay();
+        overlayContainer = buildOverlayUi();
 
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
-        root.addView(setupOverlay, new FrameLayout.LayoutParams(
+        root.addView(overlayContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
         setContentView(root);
+        registerWifiWatcher();
+
+        showLoadingState("Loading Restorch...", "Connecting to your restaurant server...");
 
         String savedBase = getSavedServerBase();
-        if (savedBase != null && !savedBase.isEmpty()) {
-            hostInput.setText(stripProtocol(savedBase));
+        if (!savedBase.isEmpty()) {
+            activeServerBase = savedBase;
             connectOrDiscoverOnStartup(savedBase);
         } else {
-            hostInput.setText(DEFAULT_HOST);
-            startAutoDiscovery(true);
+            startAutoDiscovery("Loading Restorch...", "Finding your restaurant server on Wi-Fi...");
         }
     }
 
@@ -130,7 +190,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
         s.setLoadsImagesAutomatically(true);
-        s.setMediaPlaybackRequiresUserGesture(false); // Allow Kitchen/Bar order chimes automatically
+        s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
@@ -146,14 +206,18 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 CookieManager.getInstance().flush();
+                if (url != null && url.startsWith("http") && serverReachable) {
+                    overlayContainer.setVisibility(View.GONE);
+                }
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
+                    serverReachable = false;
                     view.stopLoading();
-                    showOverlay("Connection lost to POS server (" + stripProtocol(getSavedServerBase()) + "). Tap Auto-Find or reconnect.");
+                    startAutoDiscovery("Reconnecting...", "Finding your restaurant server on Wi-Fi...");
                 }
             }
         });
@@ -195,141 +259,174 @@ public class MainActivity extends Activity {
         });
     }
 
-    private View buildSetupOverlay() {
+    private View buildOverlayUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.parseColor("#0F172A"));
+        scroll.setBackgroundColor(Color.parseColor("#090D16"));
 
-        LinearLayout outer = new LinearLayout(this);
-        outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setGravity(Gravity.CENTER);
-        int pad = dp(24);
-        outer.setPadding(pad, pad, pad, pad);
+        LinearLayout centerWrap = new LinearLayout(this);
+        centerWrap.setOrientation(LinearLayout.VERTICAL);
+        centerWrap.setGravity(Gravity.CENTER);
+        centerWrap.setPadding(dp(24), dp(32), dp(24), dp(32));
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(24), dp(28), dp(24), dp(24));
+        // 1. Minimal Branded Loading Panel (Shown on startup & while auto-scanning)
+        loadingPanel = new LinearLayout(this);
+        loadingPanel.setOrientation(LinearLayout.VERTICAL);
+        loadingPanel.setGravity(Gravity.CENTER);
+        loadingPanel.setPadding(dp(20), dp(20), dp(20), dp(20));
+
+        ImageView logoImg = new ImageView(this);
+        logoImg.setImageResource(R.mipmap.ic_launcher);
+        GradientDrawable logoMask = new GradientDrawable();
+        logoMask.setCornerRadius(dp(18));
+        logoImg.setBackground(logoMask);
+        logoImg.setClipToOutline(true);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(72), dp(72));
+        logoLp.bottomMargin = dp(20);
+        loadingPanel.addView(logoImg, logoLp);
+
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(Color.parseColor("#F97316")));
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        spLp.bottomMargin = dp(18);
+        loadingPanel.addView(spinner, spLp);
+
+        loadingTitle = new TextView(this);
+        loadingTitle.setText("Loading Restorch...");
+        loadingTitle.setTextColor(Color.parseColor("#F8FAFC"));
+        loadingTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        loadingTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        loadingTitle.setGravity(Gravity.CENTER);
+        loadingPanel.addView(loadingTitle);
+
+        loadingSubtitle = new TextView(this);
+        loadingSubtitle.setText("Finding your restaurant server on Wi-Fi...");
+        loadingSubtitle.setTextColor(Color.parseColor("#94A3B8"));
+        loadingSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        loadingSubtitle.setGravity(Gravity.CENTER);
+        loadingSubtitle.setPadding(dp(12), dp(8), dp(12), 0);
+        loadingPanel.addView(loadingSubtitle);
+
+        centerWrap.addView(loadingPanel);
+
+        // 2. Clean Action Card (Only shown if no server was found or manual setup requested)
+        actionCard = new LinearLayout(this);
+        actionCard.setOrientation(LinearLayout.VERTICAL);
+        actionCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        actionCard.setPadding(dp(24), dp(28), dp(24), dp(24));
+        actionCard.setVisibility(View.GONE);
+
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(Color.parseColor("#1E293B"));
-        cardBg.setCornerRadius(dp(18));
-        cardBg.setStroke(dp(1), Color.parseColor("#334155"));
-        card.setBackground(cardBg);
+        cardBg.setColor(Color.parseColor("#111827"));
+        cardBg.setCornerRadius(dp(22));
+        cardBg.setStroke(dp(1), Color.parseColor("#1F2937"));
+        actionCard.setBackground(cardBg);
 
-        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        cardParams.width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(36), dp(420));
+        cardLp.width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(40), dp(400));
 
-        TextView badge = new TextView(this);
-        badge.setText("RESTORCH OFFLINE LAN");
-        badge.setTextColor(Color.parseColor("#FB923C"));
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        badge.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(badge);
+        ImageView cardLogo = new ImageView(this);
+        cardLogo.setImageResource(R.mipmap.ic_launcher);
+        GradientDrawable cardLogoMask = new GradientDrawable();
+        cardLogoMask.setCornerRadius(dp(14));
+        cardLogo.setBackground(cardLogoMask);
+        cardLogo.setClipToOutline(true);
+        LinearLayout.LayoutParams cardLogoLp = new LinearLayout.LayoutParams(dp(56), dp(56));
+        cardLogoLp.bottomMargin = dp(16);
+        actionCard.addView(cardLogo, cardLogoLp);
 
-        TextView title = new TextView(this);
-        title.setText("Connect to POS Server");
-        title.setTextColor(Color.parseColor("#F8FAFC"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, dp(6), 0, dp(6));
-        card.addView(title);
+        cardTitle = new TextView(this);
+        cardTitle.setText("Restaurant Server Not Found");
+        cardTitle.setTextColor(Color.parseColor("#F8FAFC"));
+        cardTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        cardTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        cardTitle.setGravity(Gravity.CENTER);
+        actionCard.addView(cardTitle);
 
-        TextView sub = new TextView(this);
-        sub.setText("For Waiter, Kitchen, Bar, Butcher & Cashier devices on the same Wi-Fi.");
-        sub.setTextColor(Color.parseColor("#94A3B8"));
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        card.addView(sub);
+        cardMessage = new TextView(this);
+        cardMessage.setText("Make sure Restorch is open on the main computer and this device is connected to the same Wi-Fi.");
+        cardMessage.setTextColor(Color.parseColor("#94A3B8"));
+        cardMessage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        cardMessage.setGravity(Gravity.CENTER);
+        cardMessage.setPadding(dp(4), dp(8), dp(4), dp(22));
+        actionCard.addView(cardMessage);
 
-        LinearLayout statusRow = new LinearLayout(this);
-        statusRow.setOrientation(LinearLayout.HORIZONTAL);
-        statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        statusRow.setPadding(0, dp(16), 0, dp(12));
+        rescanBtn = makeButton("Scan Wi-Fi Again", "#F97316", "#FFFFFF");
+        rescanBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startAutoDiscovery("Searching Wi-Fi...", "Looking for Restorch on this network...");
+            }
+        });
+        actionCard.addView(rescanBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
 
-        spinner = new ProgressBar(this);
-        LinearLayout.LayoutParams spParams = new LinearLayout.LayoutParams(dp(20), dp(20));
-        spParams.rightMargin = dp(10);
-        spinner.setVisibility(View.GONE);
-        statusRow.addView(spinner, spParams);
+        manualToggleLink = new TextView(this);
+        manualToggleLink.setText("Enter server address manually");
+        manualToggleLink.setTextColor(Color.parseColor("#64748B"));
+        manualToggleLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        manualToggleLink.setGravity(Gravity.CENTER);
+        manualToggleLink.setPadding(dp(8), dp(18), dp(8), dp(4));
+        manualToggleLink.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean show = manualBox.getVisibility() != View.VISIBLE;
+                manualBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            }
+        });
+        actionCard.addView(manualToggleLink);
 
-        statusText = new TextView(this);
-        statusText.setText("Ready to connect.");
-        statusText.setTextColor(Color.parseColor("#E2E8F0"));
-        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        statusRow.addView(statusText);
-        card.addView(statusRow);
-
-        TextView inputLabel = new TextView(this);
-        inputLabel.setText("Main POS Computer IP & Port");
-        inputLabel.setTextColor(Color.parseColor("#CBD5E1"));
-        inputLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        inputLabel.setPadding(0, dp(4), 0, dp(6));
-        card.addView(inputLabel);
+        manualBox = new LinearLayout(this);
+        manualBox.setOrientation(LinearLayout.VERTICAL);
+        manualBox.setPadding(0, dp(12), 0, 0);
+        manualBox.setVisibility(View.GONE);
 
         hostInput = new EditText(this);
-        hostInput.setHint("e.g. 192.168.1.200:3000");
-        hostInput.setHintTextColor(Color.parseColor("#64748B"));
+        hostInput.setHint("Server address");
+        hostInput.setHintTextColor(Color.parseColor("#475569"));
         hostInput.setTextColor(Color.parseColor("#F8FAFC"));
         hostInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         hostInput.setSingleLine(true);
         hostInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         hostInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(Color.parseColor("#0F172A"));
-        inputBg.setCornerRadius(dp(10));
-        inputBg.setStroke(dp(1), Color.parseColor("#475569"));
+        inputBg.setColor(Color.parseColor("#0B0F19"));
+        inputBg.setCornerRadius(dp(12));
+        inputBg.setStroke(dp(1), Color.parseColor("#334155"));
         hostInput.setBackground(inputBg);
-        card.addView(hostInput);
+        manualBox.addView(hostInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
 
-        connectBtn = makeButton("Connect Now", "#EA580C", "#FFFFFF");
-        LinearLayout.LayoutParams btnMargin = new LinearLayout.LayoutParams(
+        connectBtn = makeButton("Connect", "#1E293B", "#F8FAFC");
+        GradientDrawable connBg = (GradientDrawable) connectBtn.getBackground();
+        connBg.setStroke(dp(1), Color.parseColor("#334155"));
+        LinearLayout.LayoutParams connLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        btnMargin.topMargin = dp(14);
+        connLp.topMargin = dp(10);
         connectBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                String raw = hostInput.getText().toString().trim();
-                connectToManualHost(raw);
+                connectToManualHost(hostInput.getText().toString().trim());
             }
         });
-        card.addView(connectBtn, btnMargin);
+        manualBox.addView(connectBtn, connLp);
 
-        scanBtn = makeButton("Auto-Find POS PC on Wi-Fi", "#334155", "#F8FAFC");
-        LinearLayout.LayoutParams scanMargin = new LinearLayout.LayoutParams(
+        actionCard.addView(manualBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        scanMargin.topMargin = dp(10);
-        scanBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                startAutoDiscovery(false);
-            }
-        });
-        card.addView(scanBtn, scanMargin);
+        ));
 
-        hotspotBtn = makeButton("Use PC Hotspot (192.168.137.1)", "#1E293B", "#94A3B8");
-        GradientDrawable hsBg = (GradientDrawable) hotspotBtn.getBackground();
-        hsBg.setStroke(dp(1), Color.parseColor("#334155"));
-        LinearLayout.LayoutParams hsMargin = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        hsMargin.topMargin = dp(10);
-        hotspotBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hostInput.setText(HOTSPOT_HOST);
-                connectToManualHost(HOTSPOT_HOST);
-            }
-        });
-        card.addView(hotspotBtn, hsMargin);
-
-        outer.addView(card, cardParams);
-        scroll.addView(outer);
+        centerWrap.addView(actionCard, cardLp);
+        scroll.addView(centerWrap);
         return scroll;
     }
 
@@ -340,28 +437,92 @@ public class MainActivity extends Activity {
         b.setTextColor(Color.parseColor(textColor));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        b.setPadding(dp(16), dp(13), dp(16), dp(13));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor(bgColor));
-        bg.setCornerRadius(dp(10));
+        bg.setCornerRadius(dp(12));
         b.setBackground(bg);
         return b;
     }
 
-    private void connectOrDiscoverOnStartup(final String savedBase) {
-        setBusy(true, "Connecting to " + stripProtocol(savedBase) + "...");
+    private void showLoadingState(String title, String subtitle) {
+        overlayContainer.setVisibility(View.VISIBLE);
+        loadingPanel.setVisibility(View.VISIBLE);
+        actionCard.setVisibility(View.GONE);
+        loadingTitle.setText(title);
+        loadingSubtitle.setText(subtitle);
+    }
+
+    private void showNotFoundState(String title, String message, boolean expandManual) {
+        overlayContainer.setVisibility(View.VISIBLE);
+        loadingPanel.setVisibility(View.GONE);
+        actionCard.setVisibility(View.VISIBLE);
+        cardTitle.setText(title);
+        cardMessage.setText(message);
+        manualBox.setVisibility(expandManual ? View.VISIBLE : View.GONE);
+    }
+
+    private void registerWifiWatcher() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    verifyCurrentServerAfterNetworkChange();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    verifyCurrentServerAfterNetworkChange();
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void verifyCurrentServerAfterNetworkChange() {
+        if (!isResumed || isScanning || activeServerBase.isEmpty()) return;
+        final String current = activeServerBase;
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = isFrontendReachable(savedBase, 1800);
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException ignored) {
+                }
+                final boolean alive = isServerAlive(current, 1500);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isResumed || isScanning) return;
+                        if (!alive) {
+                            serverReachable = false;
+                            if (webView != null) {
+                                webView.stopLoading();
+                            }
+                            startAutoDiscovery("Network Changed", "Finding Restorch on the new Wi-Fi...");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void connectOrDiscoverOnStartup(final String savedBase) {
+        showLoadingState("Loading Restorch...", "Connecting to your restaurant server...");
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final boolean ok = isFrontendReachable(savedBase, 1600);
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
                         if (ok) {
                             openPosUrl(savedBase);
                         } else {
-                            // Saved IP unreachable (e.g. router assigned new IP or switched to Hotspot) -> auto-scan!
-                            startAutoDiscovery(true);
+                            startAutoDiscovery("Loading Restorch...", "Finding your restaurant server on Wi-Fi...");
                         }
                     }
                 });
@@ -372,14 +533,14 @@ public class MainActivity extends Activity {
     private void connectToManualHost(String rawInput) {
         final String base = normalizeBaseUrl(rawInput);
         if (base == null) {
-            setBusy(false, "Please enter a valid IP (e.g. 192.168.1.200:3000).");
+            showNotFoundState("Invalid Server Address", "Please enter the server address shown in the Restorch tray menu.", true);
             return;
         }
-        setBusy(true, "Checking " + stripProtocol(base) + "...");
+        showLoadingState("Connecting...", "Checking restaurant server...");
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = isFrontendReachable(base, 2800);
+                final boolean ok = isFrontendReachable(base, 2600);
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -387,7 +548,11 @@ public class MainActivity extends Activity {
                             saveServerBase(base);
                             openPosUrl(base);
                         } else {
-                            setBusy(false, "Could not reach " + stripProtocol(base) + ". Make sure Restorch is open on the PC and you are on the same Wi-Fi.");
+                            showNotFoundState(
+                                    "Could Not Connect",
+                                    "Server did not respond. Verify Restorch is running on the main computer and both devices share the same Wi-Fi.",
+                                    true
+                            );
                         }
                     }
                 });
@@ -395,11 +560,10 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void startAutoDiscovery(final boolean autoConnectIfFound) {
+    private void startAutoDiscovery(String title, String subtitle) {
         if (isScanning) return;
         isScanning = true;
-        setupOverlay.setVisibility(View.VISIBLE);
-        setBusy(true, "Scanning Wi-Fi for Restorch POS computer...");
+        showLoadingState(title, subtitle);
 
         bgExecutor.execute(new Runnable() {
             @Override
@@ -410,15 +574,14 @@ public class MainActivity extends Activity {
                     public void run() {
                         isScanning = false;
                         if (foundBase != null) {
-                            hostInput.setText(stripProtocol(foundBase));
                             saveServerBase(foundBase);
-                            if (autoConnectIfFound || setupOverlay.getVisibility() == View.VISIBLE) {
-                                openPosUrl(foundBase);
-                            } else {
-                                setBusy(false, "Found POS server at " + stripProtocol(foundBase));
-                            }
+                            openPosUrl(foundBase);
                         } else {
-                            setBusy(false, "POS PC not found automatically. Enter the PC's IP (check Restorch tray 'Tablet URLs') or tap Auto-Find again.");
+                            showNotFoundState(
+                                    "Restaurant Server Not Found",
+                                    "Make sure Restorch is running on the main computer and this device is connected to the same Wi-Fi.",
+                                    false
+                            );
                         }
                     }
                 });
@@ -427,7 +590,7 @@ public class MainActivity extends Activity {
     }
 
     private String scanLanForRestorch() {
-        // 1. Fast check priority static/hotspot IPs first (<0.6s)
+        // 1. Fast probe common static & Windows Hotspot addresses first
         String[] fastCandidates = new String[]{
                 "192.168.1.200",
                 "192.168.0.200",
@@ -435,11 +598,11 @@ public class MainActivity extends Activity {
                 "192.168.137.1"
         };
         for (String ip : fastCandidates) {
-            String hit = probeRestorchIp(ip, 550);
+            String hit = probeRestorchIp(ip, 500);
             if (hit != null) return hit;
         }
 
-        // 2. Gather local private IPv4 /24 prefixes from Wi-Fi & network interfaces
+        // 2. Scan active private Wi-Fi /24 subnets in parallel
         Set<String> prefixes = getLocalPrivatePrefixes();
         if (prefixes.isEmpty()) {
             prefixes.add("192.168.1.");
@@ -493,7 +656,6 @@ public class MainActivity extends Activity {
     }
 
     private String probeRestorchIp(String ip, int timeoutMs) {
-        // Verify Restorch NestJS backend health endpoint first so we never mistake a router for POS
         if (httpOk("http://" + ip + ":3001/backend/v1/health", timeoutMs)) {
             if (httpOk("http://" + ip + ":3000", timeoutMs + 300)) {
                 return "http://" + ip + ":3000";
@@ -506,8 +668,20 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private boolean isServerAlive(String baseUrl, int timeoutMs) {
+        try {
+            Uri u = Uri.parse(baseUrl);
+            String host = u.getHost();
+            if (host != null && httpOk("http://" + host + ":3001/backend/v1/health", timeoutMs)) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return httpOk(baseUrl, timeoutMs);
+    }
+
     private boolean isFrontendReachable(String baseUrl, int timeoutMs) {
-        return httpOk(baseUrl + "/en/sign-in", timeoutMs) || httpOk(baseUrl, timeoutMs);
+        return isServerAlive(baseUrl, timeoutMs) || httpOk(baseUrl + "/en/sign-in", timeoutMs);
     }
 
     private boolean httpOk(String urlStr, int timeoutMs) {
@@ -579,23 +753,12 @@ public class MainActivity extends Activity {
     }
 
     private void openPosUrl(String baseUrl) {
-        setBusy(false, "Connected to " + stripProtocol(baseUrl));
-        setupOverlay.setVisibility(View.GONE);
+        activeServerBase = baseUrl;
+        serverReachable = true;
+        consecutiveFailures = 0;
         String target = baseUrl.endsWith("/") ? baseUrl + "en/sign-in" : baseUrl + "/en/sign-in";
+        showLoadingState("Loading Restorch...", "Opening workspace...");
         webView.loadUrl(target);
-    }
-
-    private void showOverlay(String message) {
-        setBusy(false, message);
-        setupOverlay.setVisibility(View.VISIBLE);
-    }
-
-    private void setBusy(boolean busy, String msg) {
-        spinner.setVisibility(busy ? View.VISIBLE : View.GONE);
-        statusText.setText(msg);
-        connectBtn.setEnabled(!busy);
-        scanBtn.setEnabled(!busy);
-        hotspotBtn.setEnabled(!busy);
     }
 
     private String normalizeBaseUrl(String raw) {
@@ -620,11 +783,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String stripProtocol(String url) {
-        if (url == null) return "";
-        return url.replaceFirst("^https?://", "").replaceAll("/+$", "");
-    }
-
     private String getSavedServerBase() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         return prefs.getString(KEY_SERVER_BASE, "");
@@ -643,32 +801,25 @@ public class MainActivity extends Activity {
         ));
     }
 
-    @Override
-    public void onBackPressed() {
-        if (setupOverlay.getVisibility() == View.VISIBLE) {
-            if (webView.getUrl() != null && !webView.getUrl().isEmpty()) {
-                setupOverlay.setVisibility(View.GONE);
-                return;
-            }
-            super.onBackPressed();
-            return;
-        }
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
+    private void showServerMenu() {
         new AlertDialog.Builder(this)
-                .setTitle("Restorch POS")
+                .setTitle("Restorch")
                 .setItems(new CharSequence[]{
                         "Reload Screen",
-                        "Change Server IP / Re-Scan Wi-Fi",
+                        "Find Restaurant Server on Wi-Fi",
+                        "Enter Server Address Manually",
                         "Exit Restorch"
                 }, (dialog, which) -> {
                     if (which == 0 && webView != null) {
                         webView.reload();
                     } else if (which == 1) {
-                        showOverlay("Current server: " + stripProtocol(getSavedServerBase()));
+                        if (webView != null) webView.stopLoading();
+                        startAutoDiscovery("Searching Wi-Fi...", "Looking for Restorch on this network...");
                     } else if (which == 2) {
+                        if (webView != null) webView.stopLoading();
+                        hostInput.setText("");
+                        showNotFoundState("Connect Manually", "Enter the server address from the Restorch desktop tray.", true);
+                    } else if (which == 3) {
                         finish();
                     }
                 })
@@ -676,17 +827,70 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (overlayContainer.getVisibility() == View.VISIBLE) {
+            if (!isScanning && serverReachable && webView.getUrl() != null && !webView.getUrl().isEmpty()) {
+                overlayContainer.setVisibility(View.GONE);
+                return;
+            }
+            super.onBackPressed();
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        // Double-tap Back from ANY screen opens the Server Menu immediately
+        if (now - lastBackPressMs <= DOUBLE_BACK_WINDOW_MS) {
+            lastBackPressMs = 0L;
+            if (webView != null) webView.stopLoading();
+            showServerMenu();
+            return;
+        }
+        lastBackPressMs = now;
+
+        // If server is currently unreachable, never freeze trying to goBack() on a dead IP
+        if (!serverReachable) {
+            if (webView != null) webView.stopLoading();
+            showServerMenu();
+            return;
+        }
+
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+            Toast.makeText(this, "Press Back twice for Server Menu", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        showServerMenu();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        isResumed = true;
+        mainHandler.removeCallbacks(heartbeatTask);
+        mainHandler.postDelayed(heartbeatTask, HEARTBEAT_INTERVAL_MS);
+    }
+
+    @Override
     protected void onPause() {
+        isResumed = false;
+        mainHandler.removeCallbacks(heartbeatTask);
         super.onPause();
         CookieManager.getInstance().flush();
     }
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
-        if (bgExecutor != null) {
-            bgExecutor.shutdownNow();
+        isResumed = false;
+        mainHandler.removeCallbacks(heartbeatTask);
+        try {
+            if (connectivityManager != null && networkCallback != null) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {
         }
+        super.onDestroy();
+        bgExecutor.shutdownNow();
     }
 
     @Override
