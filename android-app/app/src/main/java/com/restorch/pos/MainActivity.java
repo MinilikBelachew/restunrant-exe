@@ -46,10 +46,13 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -70,8 +73,14 @@ public class MainActivity extends Activity {
     private static final String KEY_SERVER_BASE = "server_base_url";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int CAMERA_PERM_REQ = 1002;
-    private static final long HEARTBEAT_INTERVAL_MS = 7000L;
+    private static final long HEARTBEAT_INTERVAL_MS = 8000L;
     private static final long DOUBLE_BACK_WINDOW_MS = 700L;
+    private static final int PROBE_OK = 1;
+    private static final int PROBE_NEXT_PORT = 0;
+    private static final int PROBE_HOST_OFFLINE = -1;
+    private static final int[] FRONTEND_PORTS = new int[]{
+            3010, 3012, 3013, 3014, 3015, 3016, 3011, 3000, 3002, 3003
+    };
 
     private WebView webView;
     private View overlayContainer;
@@ -87,6 +96,8 @@ public class MainActivity extends Activity {
     private TextView cardMessage;
     private Button rescanBtn;
     private TextView manualToggleLink;
+    private TextView detailsToggleLink;
+    private TextView detailsBox;
     private LinearLayout manualBox;
     private EditText hostInput;
     private Button connectBtn;
@@ -103,6 +114,7 @@ public class MainActivity extends Activity {
     private volatile boolean serverReachable = false;
     private volatile boolean isResumed = false;
     private volatile String activeServerBase = "";
+    private volatile String lastDiagnostic = "Ready";
     private int consecutiveFailures = 0;
     private long lastBackPressMs = 0L;
 
@@ -115,7 +127,7 @@ public class MainActivity extends Activity {
                 bgExecutor.execute(new Runnable() {
                     @Override
                     public void run() {
-                        final boolean alive = isServerAlive(target, 1600);
+                        final boolean alive = isServerAlive(target, 2400);
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
@@ -125,13 +137,13 @@ public class MainActivity extends Activity {
                                     serverReachable = true;
                                 } else {
                                     consecutiveFailures++;
-                                    serverReachable = false;
-                                    if (consecutiveFailures >= 2 && overlayContainer.getVisibility() != View.VISIBLE) {
+                                    if (consecutiveFailures >= 3 && overlayContainer.getVisibility() != View.VISIBLE) {
                                         consecutiveFailures = 0;
+                                        serverReachable = false;
                                         if (webView != null) {
                                             webView.stopLoading();
                                         }
-                                        startAutoDiscovery("Reconnecting to Restorch...", "Wi-Fi or server address changed — locating POS computer...");
+                                        startAutoDiscovery("Reconnecting to Restorch...", "Wi-Fi or server port changed — locating POS computer...");
                                     }
                                 }
                             }
@@ -183,6 +195,7 @@ public class MainActivity extends Activity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(true);
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -215,9 +228,29 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
-                    serverReachable = false;
-                    view.stopLoading();
-                    startAutoDiscovery("Reconnecting...", "Finding your restaurant server on Wi-Fi...");
+                    final String failedUrl = request.getUrl() != null ? request.getUrl().toString() : activeServerBase;
+                    final String errDesc = error != null && error.getDescription() != null
+                            ? error.getDescription().toString()
+                            : "WebView error";
+                    lastDiagnostic = "WebView failed on " + failedUrl + " (" + errDesc + ")";
+                    if (isScanning) return;
+                    bgExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            boolean stillAlive = !activeServerBase.isEmpty() && isFrontendReachable(activeServerBase, 2200);
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (stillAlive || isScanning) return;
+                                    serverReachable = false;
+                                    if (webView != null) {
+                                        webView.stopLoading();
+                                    }
+                                    startAutoDiscovery("Reconnecting...", "Finding your restaurant server on Wi-Fi...");
+                                }
+                            });
+                        }
+                    });
                 }
             }
         });
@@ -425,6 +458,40 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
+        detailsToggleLink = new TextView(this);
+        detailsToggleLink.setText("Show connection details");
+        detailsToggleLink.setTextColor(Color.parseColor("#64748B"));
+        detailsToggleLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        detailsToggleLink.setGravity(Gravity.CENTER);
+        detailsToggleLink.setPadding(dp(8), dp(14), dp(8), dp(4));
+        detailsToggleLink.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean show = detailsBox.getVisibility() != View.VISIBLE;
+                detailsBox.setVisibility(show ? View.VISIBLE : View.GONE);
+                detailsToggleLink.setText(show ? "Hide connection details" : "Show connection details");
+            }
+        });
+        actionCard.addView(detailsToggleLink);
+
+        detailsBox = new TextView(this);
+        detailsBox.setTextColor(Color.parseColor("#94A3B8"));
+        detailsBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        detailsBox.setTypeface(Typeface.MONOSPACE);
+        detailsBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        detailsBox.setVisibility(View.GONE);
+        GradientDrawable detailsBg = new GradientDrawable();
+        detailsBg.setColor(Color.parseColor("#0B0F19"));
+        detailsBg.setCornerRadius(dp(10));
+        detailsBg.setStroke(dp(1), Color.parseColor("#1E293B"));
+        detailsBox.setBackground(detailsBg);
+        LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        detLp.topMargin = dp(8);
+        actionCard.addView(detailsBox, detLp);
+
         centerWrap.addView(actionCard, cardLp);
         scroll.addView(centerWrap);
         return scroll;
@@ -460,6 +527,11 @@ public class MainActivity extends Activity {
         cardTitle.setText(title);
         cardMessage.setText(message);
         manualBox.setVisibility(expandManual ? View.VISIBLE : View.GONE);
+        if (detailsBox != null) {
+            Set<String> prefixes = getLocalPrivatePrefixes();
+            String subnetText = prefixes.isEmpty() ? "unknown" : android.text.TextUtils.join(", ", prefixes);
+            detailsBox.setText("Wi-Fi subnets: " + subnetText + "\nLast check: " + lastDiagnostic);
+        }
     }
 
     private void registerWifiWatcher() {
@@ -515,12 +587,23 @@ public class MainActivity extends Activity {
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = isFrontendReachable(savedBase, 1600);
+                String resolved = isFrontendReachable(savedBase, 2200) ? savedBase : null;
+                if (resolved == null) {
+                    try {
+                        String host = Uri.parse(savedBase).getHost();
+                        if (host != null && !host.isEmpty()) {
+                            resolved = probeRestorchIp(host, 1500);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                final String finalUrl = resolved;
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (ok) {
-                            openPosUrl(savedBase);
+                        if (finalUrl != null) {
+                            saveServerBase(finalUrl);
+                            openPosUrl(finalUrl);
                         } else {
                             startAutoDiscovery("Loading Restorch...", "Finding your restaurant server on Wi-Fi...");
                         }
@@ -531,6 +614,7 @@ public class MainActivity extends Activity {
     }
 
     private void connectToManualHost(String rawInput) {
+        final boolean hasExplicitPort = rawInput.matches(".*:\\d+(/.*)?$");
         final String base = normalizeBaseUrl(rawInput);
         if (base == null) {
             showNotFoundState("Invalid Server Address", "Please enter the server address shown in the Restorch tray menu.", true);
@@ -540,13 +624,23 @@ public class MainActivity extends Activity {
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = isFrontendReachable(base, 2600);
+                String resolved = isFrontendReachable(base, 2600) ? base : null;
+                if (resolved == null && !hasExplicitPort) {
+                    try {
+                        String host = Uri.parse(base).getHost();
+                        if (host != null && !host.isEmpty()) {
+                            resolved = probeRestorchIp(host, 1800);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                final String finalUrl = resolved;
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (ok) {
-                            saveServerBase(base);
-                            openPosUrl(base);
+                        if (finalUrl != null) {
+                            saveServerBase(finalUrl);
+                            openPosUrl(finalUrl);
                         } else {
                             showNotFoundState(
                                     "Could Not Connect",
@@ -590,7 +684,20 @@ public class MainActivity extends Activity {
     }
 
     private String scanLanForRestorch() {
-        // 1. Fast probe common static & Windows Hotspot addresses first
+        // 0. If we previously knew a server IP, probe all fallback ports on that host first
+        String saved = getSavedServerBase();
+        if (!saved.isEmpty()) {
+            try {
+                String savedHost = Uri.parse(saved).getHost();
+                if (savedHost != null && !savedHost.isEmpty()) {
+                    String hit = probeRestorchIp(savedHost, 1600);
+                    if (hit != null) return hit;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 1. Fast probe common static & Windows Hotspot addresses with generous Wi-Fi timeout
         String[] fastCandidates = new String[]{
                 "192.168.1.200",
                 "192.168.0.200",
@@ -598,7 +705,7 @@ public class MainActivity extends Activity {
                 "192.168.137.1"
         };
         for (String ip : fastCandidates) {
-            String hit = probeRestorchIp(ip, 500);
+            String hit = probeRestorchIp(ip, 1500);
             if (hit != null) return hit;
         }
 
@@ -627,7 +734,7 @@ public class MainActivity extends Activity {
                     @Override
                     public String call() {
                         if (foundFlag.get()) return null;
-                        String res = probeRestorchIp(candidateIp, 650);
+                        String res = probeRestorchIp(candidateIp, 900);
                         if (res != null) {
                             foundFlag.set(true);
                         }
@@ -656,46 +763,30 @@ public class MainActivity extends Activity {
     }
 
     private String probeRestorchIp(String ip, int timeoutMs) {
-        if (httpOk("http://" + ip + ":3011/backend/v1/health", timeoutMs)) {
-            if (httpOk("http://" + ip + ":3010", timeoutMs + 300)) {
-                return "http://" + ip + ":3010";
+        for (int port : FRONTEND_PORTS) {
+            String base = "http://" + ip + ":" + port;
+            int status = probeUrlStatus(base + "/en/sign-in", timeoutMs);
+            if (status == PROBE_OK) {
+                return base;
             }
-            if (httpOk("http://" + ip + ":3012", timeoutMs + 300)) {
-                return "http://" + ip + ":3012";
+            if (status == PROBE_HOST_OFFLINE) {
+                // IP itself did not respond on TCP at all; skip probing extra ports on an offline IP
+                return null;
             }
-            return "http://" + ip + ":3010";
-        }
-        if (httpOk("http://" + ip + ":3001/backend/v1/health", timeoutMs)) {
-            if (httpOk("http://" + ip + ":3000", timeoutMs + 300)) {
-                return "http://" + ip + ":3000";
-            }
-            if (httpOk("http://" + ip + ":3002", timeoutMs + 300)) {
-                return "http://" + ip + ":3002";
-            }
-            return "http://" + ip + ":3000";
         }
         return null;
     }
 
     private boolean isServerAlive(String baseUrl, int timeoutMs) {
-        try {
-            Uri u = Uri.parse(baseUrl);
-            String host = u.getHost();
-            if (host != null &&
-                    (httpOk("http://" + host + ":3011/backend/v1/health", timeoutMs) ||
-                     httpOk("http://" + host + ":3001/backend/v1/health", timeoutMs))) {
-                return true;
-            }
-        } catch (Exception ignored) {
-        }
-        return httpOk(baseUrl, timeoutMs);
+        return isFrontendReachable(baseUrl, timeoutMs);
     }
 
     private boolean isFrontendReachable(String baseUrl, int timeoutMs) {
-        return isServerAlive(baseUrl, timeoutMs) || httpOk(baseUrl + "/en/sign-in", timeoutMs);
+        String target = baseUrl.endsWith("/") ? baseUrl + "en/sign-in" : baseUrl + "/en/sign-in";
+        return probeUrlStatus(target, timeoutMs) == PROBE_OK;
     }
 
-    private boolean httpOk(String urlStr, int timeoutMs) {
+    private int probeUrlStatus(String urlStr, int timeoutMs) {
         HttpURLConnection conn = null;
         try {
             URL u = new URL(urlStr);
@@ -705,9 +796,21 @@ public class MainActivity extends Activity {
             conn.setInstanceFollowRedirects(true);
             conn.setRequestMethod("GET");
             int code = conn.getResponseCode();
-            return code >= 200 && code < 400;
+            if (code >= 200 && code < 400) {
+                lastDiagnostic = "OK (" + code + ") " + urlStr;
+                return PROBE_OK;
+            }
+            lastDiagnostic = "HTTP " + code + " on " + urlStr;
+            return PROBE_NEXT_PORT;
+        } catch (ConnectException e) {
+            lastDiagnostic = "Port closed on " + urlStr;
+            return PROBE_NEXT_PORT;
+        } catch (SocketTimeoutException | NoRouteToHostException e) {
+            lastDiagnostic = "Timeout (" + timeoutMs + "ms) on " + urlStr;
+            return PROBE_HOST_OFFLINE;
         } catch (Exception e) {
-            return false;
+            lastDiagnostic = (e.getClass().getSimpleName()) + " on " + urlStr;
+            return PROBE_NEXT_PORT;
         } finally {
             if (conn != null) {
                 conn.disconnect();
