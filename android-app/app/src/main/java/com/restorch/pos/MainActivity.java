@@ -656,6 +656,15 @@ public class MainActivity extends Activity {
     }
 
     private String probeRestorchIp(String ip, int timeoutMs) {
+        if (httpOk("http://" + ip + ":3011/backend/v1/health", timeoutMs)) {
+            if (httpOk("http://" + ip + ":3010", timeoutMs + 300)) {
+                return "http://" + ip + ":3010";
+            }
+            if (httpOk("http://" + ip + ":3012", timeoutMs + 300)) {
+                return "http://" + ip + ":3012";
+            }
+            return "http://" + ip + ":3010";
+        }
         if (httpOk("http://" + ip + ":3001/backend/v1/health", timeoutMs)) {
             if (httpOk("http://" + ip + ":3000", timeoutMs + 300)) {
                 return "http://" + ip + ":3000";
@@ -672,7 +681,9 @@ public class MainActivity extends Activity {
         try {
             Uri u = Uri.parse(baseUrl);
             String host = u.getHost();
-            if (host != null && httpOk("http://" + host + ":3001/backend/v1/health", timeoutMs)) {
+            if (host != null &&
+                    (httpOk("http://" + host + ":3011/backend/v1/health", timeoutMs) ||
+                     httpOk("http://" + host + ":3001/backend/v1/health", timeoutMs))) {
                 return true;
             }
         } catch (Exception ignored) {
@@ -775,7 +786,7 @@ public class MainActivity extends Activity {
             if (host == null || host.isEmpty()) return null;
             int port = uri.getPort();
             if (port <= 0) {
-                port = "http".equalsIgnoreCase(scheme) ? 3000 : -1;
+                port = "http".equalsIgnoreCase(scheme) ? 3010 : -1;
             }
             return port > 0 ? (scheme + "://" + host + ":" + port) : (scheme + "://" + host);
         } catch (Exception e) {

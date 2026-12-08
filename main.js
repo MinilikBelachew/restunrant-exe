@@ -8,8 +8,8 @@ const net = require('net');
 const crypto = require('crypto');
 
 const DEFAULT_PG_PORT = 5433;
-const DEFAULT_BACKEND_PORT = 3001;
-const DEFAULT_FRONTEND_PORT = 3000;
+const DEFAULT_BACKEND_PORT = 3011;
+const DEFAULT_FRONTEND_PORT = 3010;
 const DB_NAME = 'restorch';
 const CLOUD_URL = 'https://restaurant.learnica.net';
 const IS_LOW_RAM_PC = os.totalmem() <= 4.5 * 1024 * 1024 * 1024;

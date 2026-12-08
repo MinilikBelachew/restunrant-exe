@@ -27,7 +27,7 @@ if (!fs.existsSync(backendEntry)) {
 }
 if (!fs.existsSync(frontendStandalone)) {
   throw new Error(
-    `Frontend standalone build not found at ${frontendStandalone}. Build fanaye-resturant with NEXT_PUBLIC_API_URL=http://localhost:3001/backend/v1 first.`,
+    `Frontend standalone build not found at ${frontendStandalone}. Build fanaye-resturant with NEXT_PUBLIC_API_URL=http://localhost:3011/backend/v1 first.`,
   );
 }
 if (fs.existsSync(frontendChunksDir)) {
@@ -36,7 +36,7 @@ if (fs.existsSync(frontendChunksDir)) {
     const content = fs.readFileSync(path.join(frontendChunksDir, file), 'utf8');
     if (content.includes('localhost:5000')) {
       throw new Error(
-        `Frontend chunk ${file} has dev URL "localhost:5000" baked in! Rebuild fanaye-resturant with NEXT_PUBLIC_API_URL=http://localhost:3001/backend/v1, NEXT_PUBLIC_APP_URL=http://localhost:3000, NEXT_PUBLIC_SOCKET_URL=http://localhost:3001.`,
+        `Frontend chunk ${file} has dev URL "localhost:5000" baked in! Rebuild fanaye-resturant with NEXT_PUBLIC_API_URL=http://localhost:3011/backend/v1, NEXT_PUBLIC_APP_URL=http://localhost:3010, NEXT_PUBLIC_SOCKET_URL=http://localhost:3011.`,
       );
     }
   }

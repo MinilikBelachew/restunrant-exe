@@ -36,12 +36,12 @@ restunrat/
    npx.cmd prisma generate
    npm.cmd run build
    ```
-3. **Build the frontend** (Next.js standalone pointed at the local desktop backend on port `3001`):
+3. **Build the frontend** (Next.js standalone pointed at the local desktop backend on port `3011`):
    ```cmd
    cd /d c:\Users\mila\Desktop\restunrat\fanaye-resturant
-   set NEXT_PUBLIC_API_URL=http://localhost:3001/backend/v1
-   set NEXT_PUBLIC_APP_URL=http://localhost:3000
-   set NEXT_PUBLIC_SOCKET_URL=http://localhost:3001
+   set NEXT_PUBLIC_API_URL=http://localhost:3011/backend/v1
+   set NEXT_PUBLIC_APP_URL=http://localhost:3010
+   set NEXT_PUBLIC_SOCKET_URL=http://localhost:3011
    npm.cmd install
    npm.cmd run build
    ```
