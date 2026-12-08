@@ -575,13 +575,24 @@ async function startPostgres(paths, envVars) {
     await execPromise(createdb, ['-h', '127.0.0.1', '-p', String(activePgPort), '-U', 'postgres', DB_NAME]);
   }
 
-  // Run Prisma migrations only on first run or after app version update
+  // Run Prisma migrations on first run, app version change, or whenever bundled migrations changed
   const markerPath = path.join(paths.userDataDir, '.migrated-version');
   const currentVersion = app.getVersion();
+  const migrationsDir = path.join(paths.backendDir, 'prisma', 'migrations');
+  let migrationSig = '';
+  try {
+    if (fs.existsSync(migrationsDir)) {
+      const dirs = fs.readdirSync(migrationsDir).sort();
+      migrationSig = dirs[dirs.length - 1] || '';
+    }
+  } catch {
+    migrationSig = '';
+  }
+  const migrationMarker = migrationSig ? `${currentVersion}:${migrationSig}` : currentVersion;
   const prevVersion = fs.existsSync(markerPath) ? fs.readFileSync(markerPath, 'utf8').trim() : '';
 
-  if (prevVersion !== currentVersion || check.stdout.trim() !== '1') {
-    appendLog(paths.logPath, 'Running Prisma migrations...');
+  if (prevVersion !== migrationMarker || check.stdout.trim() !== '1') {
+    appendLog(paths.logPath, `Running Prisma migrations (${migrationMarker})...`);
     const prismaCli = path.join(paths.backendDir, 'node_modules', 'prisma', 'build', 'index.js');
     const schemaPath = path.join(paths.backendDir, 'prisma', 'schema.prisma');
     const prismaCacheDir = path.join(paths.userDataDir, 'prisma-cache');
@@ -601,7 +612,7 @@ async function startPostgres(paths, envVars) {
         },
       },
     );
-    fs.writeFileSync(markerPath, currentVersion, 'utf8');
+    fs.writeFileSync(markerPath, migrationMarker, 'utf8');
   }
   appendLog(paths.logPath, 'PostgreSQL & migrations ready.');
 }
