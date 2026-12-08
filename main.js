@@ -443,6 +443,142 @@ function ensureUserEnv(paths) {
   return parsed;
 }
 
+const KNOWN_RECOVERABLE_MIGRATIONS = [
+  '20261207153000_fnb_inventory_count_waste',
+  '20261207154000_fnb_inventory_catalog',
+  '20261207170000_add_purchaser_role_and_handovers',
+];
+
+async function backupDatabaseBeforeMigrate(paths) {
+  const pgDump = path.join(paths.pgBinDir, 'pg_dump.exe');
+  if (!fs.existsSync(pgDump)) return;
+  const backupPath = path.join(paths.userDataDir, 'pre-migrate-backup.dump');
+  const tmpPath = `${backupPath}.tmp`;
+  try {
+    appendLog(paths.logPath, 'Taking pre-migration safety backup...');
+    await execPromise(pgDump, [
+      '-h',
+      '127.0.0.1',
+      '-p',
+      String(activePgPort),
+      '-U',
+      'postgres',
+      '-Fc',
+      '-f',
+      tmpPath,
+      DB_NAME,
+    ]);
+    if (fs.existsSync(tmpPath)) {
+      if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+      fs.renameSync(tmpPath, backupPath);
+      appendLog(paths.logPath, 'Pre-migration safety backup saved.');
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    appendLog(paths.logPath, `Pre-migration backup skipped: ${err.message}`);
+  }
+}
+
+async function syncAllPublicSequences(psql, paths) {
+  const sql = `
+DO $$
+DECLARE
+  rec RECORD;
+BEGIN
+  FOR rec IN
+    SELECT
+      n.nspname AS schema_name,
+      c.relname AS table_name,
+      a.attname AS column_name,
+      pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) AS seq_name
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE n.nspname = 'public'
+      AND c.relkind = 'r'
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) IS NOT NULL
+  LOOP
+    EXECUTE format(
+      'SELECT setval(%L, COALESCE((SELECT MAX(%I) FROM %I.%I), 1), (SELECT COUNT(*) > 0 FROM %I.%I))',
+      rec.seq_name,
+      rec.column_name, rec.schema_name, rec.table_name,
+      rec.schema_name, rec.table_name
+    );
+  END LOOP;
+END $$;
+`.trim();
+
+  try {
+    await execPromise(psql, [
+      '-h',
+      '127.0.0.1',
+      '-p',
+      String(activePgPort),
+      '-U',
+      'postgres',
+      '-d',
+      DB_NAME,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-c',
+      sql,
+    ]);
+    appendLog(paths.logPath, 'Synchronized PostgreSQL ID sequences.');
+  } catch (err) {
+    appendLog(paths.logPath, `Sequence sync skipped: ${err.message}`);
+  }
+}
+
+async function recoverKnownFailedMigrations(psql, paths, envVars, prismaCli, schemaPath) {
+  let failedNames = [];
+  try {
+    const res = await execPromise(psql, [
+      '-h',
+      '127.0.0.1',
+      '-p',
+      String(activePgPort),
+      '-U',
+      'postgres',
+      '-d',
+      DB_NAME,
+      '-tAc',
+      "SELECT migration_name FROM public._prisma_migrations WHERE finished_at IS NULL AND rolled_back_at IS NULL",
+    ]);
+    failedNames = res.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((name) => KNOWN_RECOVERABLE_MIGRATIONS.includes(name));
+  } catch {
+    return;
+  }
+
+  for (const name of failedNames) {
+    appendLog(paths.logPath, `Recovering interrupted migration ${name} before deploy...`);
+    const prismaCacheDir = path.join(paths.userDataDir, 'prisma-cache');
+    await execPromise(
+      process.execPath,
+      [prismaCli, 'migrate', 'resolve', '--rolled-back', name, '--schema', schemaPath],
+      {
+        cwd: paths.backendDir,
+        env: {
+          ...process.env,
+          ...envVars,
+          CACHE_DIR: prismaCacheDir,
+          XDG_CACHE_HOME: prismaCacheDir,
+          CHECKPOINT_DISABLE: '1',
+          ELECTRON_RUN_AS_NODE: '1',
+        },
+      },
+    );
+  }
+}
+
 async function startPostgres(paths, envVars) {
   const postgresExe = path.join(paths.pgBinDir, 'postgres.exe');
   const initdb = path.join(paths.pgBinDir, 'initdb.exe');
@@ -592,11 +728,18 @@ async function startPostgres(paths, envVars) {
   const prevVersion = fs.existsSync(markerPath) ? fs.readFileSync(markerPath, 'utf8').trim() : '';
 
   if (prevVersion !== migrationMarker || check.stdout.trim() !== '1') {
-    appendLog(paths.logPath, `Running Prisma migrations (${migrationMarker})...`);
     const prismaCli = path.join(paths.backendDir, 'node_modules', 'prisma', 'build', 'index.js');
     const schemaPath = path.join(paths.backendDir, 'prisma', 'schema.prisma');
     const prismaCacheDir = path.join(paths.userDataDir, 'prisma-cache');
     fs.mkdirSync(prismaCacheDir, { recursive: true });
+
+    if (check.stdout.trim() === '1') {
+      await backupDatabaseBeforeMigrate(paths);
+      await syncAllPublicSequences(psql, paths);
+      await recoverKnownFailedMigrations(psql, paths, envVars, prismaCli, schemaPath);
+    }
+
+    appendLog(paths.logPath, `Running Prisma migrations (${migrationMarker})...`);
     await execPromise(
       process.execPath,
       [prismaCli, 'migrate', 'deploy', '--schema', schemaPath],
