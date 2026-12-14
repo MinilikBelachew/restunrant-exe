@@ -257,11 +257,13 @@ function checkHostPortFree(port, host, opts = {}) {
 
 async function isPortFree(port) {
   // Check exact dual-stack default bind used by NestJS/Express (`listen(port)`) plus explicit IPv4/IPv6 loopbacks
-  if (!(await checkHostPortFree(port, null))) return false;
-  if (!(await checkHostPortFree(port, '127.0.0.1'))) return false;
-  if (!(await checkHostPortFree(port, '0.0.0.0'))) return false;
-  if (!(await checkHostPortFree(port, '::1', { ignoreUnsupported: true }))) return false;
-  return true;
+  const checks = await Promise.all([
+    checkHostPortFree(port, null),
+    checkHostPortFree(port, '127.0.0.1'),
+    checkHostPortFree(port, '0.0.0.0'),
+    checkHostPortFree(port, '::1', { ignoreUnsupported: true }),
+  ]);
+  return checks.every(Boolean);
 }
 
 async function findFreePort(preferredPort, exclude = new Set(), maxAttempts = 40) {
@@ -636,22 +638,29 @@ async function startPostgres(paths, envVars) {
       paths.logPath,
       `Starting PostgreSQL on port ${activePgPort} (${IS_LOW_RAM_PC ? 'low-RAM' : 'standard'} profile)...`,
     );
+    // jit/huge_pages off = faster connections on POS PCs. fsync stays on (no data-risk).
     const pgTuningArgs = IS_LOW_RAM_PC
       ? [
+          '-c', 'listen_addresses=127.0.0.1',
           '-c', 'shared_buffers=64MB',
           '-c', 'work_mem=2MB',
           '-c', 'maintenance_work_mem=16MB',
           '-c', 'max_connections=40',
           '-c', 'wal_compression=on',
           '-c', 'checkpoint_timeout=15min',
+          '-c', 'jit=off',
+          '-c', 'huge_pages=off',
         ]
       : [
+          '-c', 'listen_addresses=127.0.0.1',
           '-c', 'shared_buffers=128MB',
           '-c', 'work_mem=4MB',
           '-c', 'maintenance_work_mem=64MB',
           '-c', 'max_connections=50',
           '-c', 'wal_compression=on',
           '-c', 'checkpoint_timeout=15min',
+          '-c', 'jit=off',
+          '-c', 'huge_pages=off',
         ];
     const pgLogFd = fs.openSync(paths.pgLogPath, 'a');
     pgProc = spawn(
@@ -685,7 +694,7 @@ async function startPostgres(paths, envVars) {
         pgReady = true;
         break;
       } catch {
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 300));
       }
     }
 
@@ -841,7 +850,7 @@ function waitForHttp(url, timeoutMs = 45000, getProc = null, requestTimeoutMs = 
           settled = true;
           reject(new Error(`Timeout waiting for ${url}`));
         } else {
-          setTimeout(attempt, 500);
+          setTimeout(attempt, 250);
         }
       };
       const req = http.get(url, { agent: false }, (res) => {
@@ -937,7 +946,7 @@ function createSplashHtml() {
     <body>
       <div class="spinner"></div>
       <h1>Restorch</h1>
-      <p>Starting local database and offline server...</p>
+      <p id="status">Starting local database and offline server...</p>
     </body>
     </html>
   `;
@@ -1013,6 +1022,16 @@ function createTray(paths) {
   ]);
 
   tray.setContextMenu(contextMenu);
+}
+
+function setSplashStatus(text) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const safe = JSON.stringify(String(text || ''));
+  void mainWindow.webContents
+    .executeJavaScript(
+      `var el = document.getElementById('status'); if (el) el.textContent = ${safe};`,
+    )
+    .catch(() => {});
 }
 
 function createWindow(paths) {
@@ -1142,24 +1161,29 @@ if (gotTheLock) {
           await resolveActivePorts(paths);
           createTray(paths);
           const envVars = ensureUserEnv(paths);
+          setSplashStatus('Starting local database...');
           await startPostgres(paths, envVars);
           await verifyDesktopHardwareLicense(paths, envVars.DESKTOP_HARDWARE_HASH);
+          setSplashStatus('Starting POS server and screen together...');
           startBackend(paths, envVars);
-          await waitForHttp(
-            `http://127.0.0.1:${activeBackendPort}/backend/v1/health`,
-            240000,
-            () => backendProc,
-            10000,
-          );
           startFrontend(paths, envVars);
-          await waitForHttp(
-            `http://127.0.0.1:${activeFrontendPort}`,
-            180000,
-            () => frontendProc,
-            20000,
-          );
+          await Promise.all([
+            waitForHttp(
+              `http://127.0.0.1:${activeBackendPort}/backend/v1/health`,
+              240000,
+              () => backendProc,
+              10000,
+            ),
+            waitForHttp(
+              `http://127.0.0.1:${activeFrontendPort}`,
+              180000,
+              () => frontendProc,
+              20000,
+            ),
+          ]);
 
           servicesReady = true;
+          setSplashStatus('Opening Restorch...');
           if (mainWindow) {
             await mainWindow.loadURL(`http://localhost:${activeFrontendPort}`);
           }

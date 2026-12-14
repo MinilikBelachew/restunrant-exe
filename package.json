@@ -1,6 +1,6 @@
 {
   "name": "restorch-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Restorch Offline POS Desktop Server & Client",
   "main": "entry.js",
   "scripts": {
