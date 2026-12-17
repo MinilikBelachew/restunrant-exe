@@ -727,7 +727,13 @@ async function startPostgres(paths, envVars) {
   let migrationSig = '';
   try {
     if (fs.existsSync(migrationsDir)) {
-      const dirs = fs.readdirSync(migrationsDir).sort();
+      // Only migration folders — ignore files like migration_lock.toml so new
+      // migrations still change the marker and trigger migrate deploy.
+      const dirs = fs
+        .readdirSync(migrationsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
       migrationSig = dirs[dirs.length - 1] || '';
     }
   } catch {
